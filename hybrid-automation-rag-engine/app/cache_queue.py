@@ -12,10 +12,26 @@ class CacheQueue:
 
     def get_json(self, key: str) -> dict | None:
         raw = self.client.get(key)
-        return json.loads(raw) if raw else None
+        if not raw:
+            return None
+        try:
+            value = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
 
     def set_json(self, key: str, value: dict, ttl_seconds: int = 3600) -> None:
         self.client.setex(key, ttl_seconds, json.dumps(value))
+
+    def increment_rate_limit(self, key: str, window_seconds: int) -> int:
+        script = """
+        local count = redis.call('INCR', KEYS[1])
+        if count == 1 then
+            redis.call('EXPIRE', KEYS[1], ARGV[1])
+        end
+        return count
+        """
+        return int(self.client.eval(script, 1, key, window_seconds))
 
     def enqueue_job(self, queue_name: str, payload: dict) -> int:
         return self.client.rpush(queue_name, json.dumps(payload))

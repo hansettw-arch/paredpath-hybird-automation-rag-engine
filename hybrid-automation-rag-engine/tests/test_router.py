@@ -1,3 +1,7 @@
+import pytest
+
+from pydantic import ValidationError
+
 from app.router import AutomationTask, route_task
 from app.rag_qdrant import chunk_text
 
@@ -29,7 +33,9 @@ def test_deterministic_invoice_skips_llm():
         task_type="invoice_extract",
         payload="Please process INV-48291 for $1250.50 today.",
     )
-    out = route_task(task, cache, llm)
+    out = route_task(
+        task, cache, llm, tenant_id="tenant-a", department="finance"
+    )
     assert out["mode"] == "deterministic"
     assert out["result"] == {"invoice_id": "48291", "amount": 1250.50}
     assert llm.calls == 0
@@ -42,8 +48,12 @@ def test_cache_hit_avoids_repeat_llm_call():
         task_type="triage_ticket",
         payload="Customer cannot reset SSO password.",
     )
-    first = route_task(task, cache, llm)
-    second = route_task(task, cache, llm)
+    first = route_task(
+        task, cache, llm, tenant_id="tenant-a", department="finance"
+    )
+    second = route_task(
+        task, cache, llm, tenant_id="tenant-a", department="finance"
+    )
     assert first["mode"] == "llm"
     assert second["mode"] == "cache"
     assert llm.calls == 1
@@ -54,3 +64,76 @@ def test_chunk_text_overlap():
     chunks = chunk_text(words, size=40, overlap=10)
     assert len(chunks) >= 3
     assert chunks[0].split()[-10:] == chunks[1].split()[:10]
+
+
+def test_cache_is_not_shared_between_different_payloads():
+    cache, llm = FakeCache(), FakeLLM()
+    first = AutomationTask(
+        task_id="same-id",
+        task_type="triage_ticket",
+        payload="Customer cannot log in.",
+    )
+    second = AutomationTask(
+        task_id="same-id",
+        task_type="triage_ticket",
+        payload="Customer requested a refund.",
+    )
+
+    assert route_task(
+        first, cache, llm, tenant_id="tenant-a", department="finance"
+    )["mode"] == "llm"
+    assert route_task(
+        second, cache, llm, tenant_id="tenant-a", department="finance"
+    )["mode"] == "llm"
+    assert llm.calls == 2
+
+
+def test_cache_is_isolated_between_tenants():
+    cache, llm = FakeCache(), FakeLLM()
+    task = AutomationTask(
+        task_id="same-id",
+        task_type="triage_ticket",
+        payload="Customer cannot log in.",
+    )
+
+    route_task(task, cache, llm, tenant_id="tenant-a", department="finance")
+    result = route_task(
+        task, cache, llm, tenant_id="tenant-b", department="finance"
+    )
+
+    assert result["mode"] == "llm"
+    assert llm.calls == 2
+
+
+def test_cache_is_isolated_between_departments():
+    cache, llm = FakeCache(), FakeLLM()
+    task = AutomationTask(
+        task_id="same-id",
+        task_type="triage_ticket",
+        payload="Customer cannot log in.",
+    )
+
+    route_task(task, cache, llm, tenant_id="tenant-a", department="finance")
+    result = route_task(task, cache, llm, tenant_id="tenant-a", department="hr")
+
+    assert result["mode"] == "llm"
+    assert llm.calls == 2
+
+
+def test_task_input_rejects_unknown_fields_and_invalid_ids():
+    with pytest.raises(ValidationError):
+        AutomationTask(
+            task_id="../../unsafe",
+            task_type="triage_ticket",
+            payload="A ticket",
+        )
+
+    with pytest.raises(ValidationError):
+        AutomationTask.model_validate(
+            {
+                "task_id": "valid-id",
+                "task_type": "triage_ticket",
+                "payload": "A ticket",
+                "unexpected": "rejected",
+            }
+        )

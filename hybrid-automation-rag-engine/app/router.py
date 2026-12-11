@@ -1,6 +1,8 @@
 import re
+import json
+import hashlib
 from typing import Protocol
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class LLMClient(Protocol):
@@ -13,13 +15,27 @@ class CacheStore(Protocol):
 
 
 class AutomationTask(BaseModel):
-    task_id: str
-    task_type: str  # "invoice_extract" | "triage_ticket"
-    payload: str
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$")
+    task_type: str = Field(pattern=r"^(invoice_extract|triage_ticket)$")
+    payload: str = Field(min_length=1, max_length=20_000)
 
 
-def route_task(task: AutomationTask, cache: CacheStore, llm: LLMClient) -> dict:
-    cache_key = f"task:{task.task_id}"
+def route_task(
+    task: AutomationTask,
+    cache: CacheStore,
+    llm: LLMClient,
+    tenant_id: str,
+    department: str,
+) -> dict:
+    canonical_request = json.dumps(
+        {"task_type": task.task_type, "payload": task.payload},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    request_hash = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    cache_key = f"task:v3:{tenant_id}:{department}:{request_hash}"
     if cached := cache.get_json(cache_key):
         return {"mode": "cache", "result": cached}
 
